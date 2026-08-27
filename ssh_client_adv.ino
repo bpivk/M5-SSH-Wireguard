@@ -1801,11 +1801,140 @@ void runConnect(int idx) {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 struct TCell {
-    char     ch;
+    uint16_t ch;
     uint16_t fg;
     uint16_t bg;
     bool     bold;
 };
+
+// ── Unicode glyph rendering ───────────────────────────────────────────────────
+// Instead of collapsing Unicode to ASCII, TCell now stores the codepoint and the
+// shapes below are drawn as geometry. Box-drawing is encoded as a stub mask
+// (1=up 2=down 4=left 8=right), which covers light/heavy/double/rounded alike.
+static const uint8_t BOXMASK[128] = {
+    0x0C, 0x0C, 0x03, 0x03, 0x0C, 0x0C, 0x03, 0x03, 0x0C, 0x0C, 0x03, 0x03, 0x0A, 0x0A, 0x0A, 0x0A,
+    0x06, 0x06, 0x06, 0x06, 0x09, 0x09, 0x09, 0x09, 0x05, 0x05, 0x05, 0x05, 0x0B, 0x0B, 0x0B, 0x0B,
+    0x0B, 0x0B, 0x0B, 0x0B, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x0E, 0x0E, 0x0E, 0x0E,
+    0x0E, 0x0E, 0x0E, 0x0E, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0F, 0x0F, 0x0F, 0x0F,
+    0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0C, 0x0C, 0x03, 0x03,
+    0x0C, 0x03, 0x0A, 0x0A, 0x0A, 0x06, 0x06, 0x06, 0x09, 0x09, 0x09, 0x05, 0x05, 0x05, 0x0B, 0x0B,
+    0x0B, 0x07, 0x07, 0x07, 0x0E, 0x0E, 0x0E, 0x0D, 0x0D, 0x0D, 0x0F, 0x0F, 0x0F, 0x0A, 0x06, 0x05,
+    0x09, 0x00, 0x00, 0x00, 0x04, 0x01, 0x08, 0x02, 0x04, 0x01, 0x08, 0x02, 0x0C, 0x03, 0x0C, 0x03
+};
+
+static void drawBoxGlyph(int px,int py,int w,int h,uint16_t fg,uint8_t msk){
+    int t  = (w >= 10) ? 2 : 1;
+    int vx = px + (w - t)/2;
+    int hy = py + (h - t)/2;
+    if (msk & 1) M5Cardputer.Display.fillRect(vx, py, t, hy - py + t, fg);
+    if (msk & 2) M5Cardputer.Display.fillRect(vx, hy, t, py + h - hy, fg);
+    if (msk & 4) M5Cardputer.Display.fillRect(px, hy, vx - px + t, t, fg);
+    if (msk & 8) M5Cardputer.Display.fillRect(vx, hy, px + w - vx, t, fg);
+}
+
+static void drawBlockGlyph(int px,int py,int w,int h,uint16_t fg,uint32_t cp){
+    if (cp >= 0x2581 && cp <= 0x2588) {            // lower n/8
+        int n = cp - 0x2580, hh = h * n / 8;
+        M5Cardputer.Display.fillRect(px, py + h - hh, w, hh, fg); return;
+    }
+    if (cp >= 0x2589 && cp <= 0x258F) {            // left n/8
+        int n = 0x2590 - cp, ww = w * n / 8;
+        M5Cardputer.Display.fillRect(px, py, ww, h, fg); return;
+    }
+    if (cp == 0x2580) { M5Cardputer.Display.fillRect(px, py, w, h/2, fg); return; }
+    if (cp == 0x2590) { M5Cardputer.Display.fillRect(px + w/2, py, w - w/2, h, fg); return; }
+    if (cp == 0x2594) { M5Cardputer.Display.fillRect(px, py, w, h/8 ? h/8 : 1, fg); return; }
+    if (cp == 0x2595) { int ww = w/8 ? w/8 : 1; M5Cardputer.Display.fillRect(px+w-ww, py, ww, h, fg); return; }
+    if (cp >= 0x2591 && cp <= 0x2593) {            // shades, by dither density
+        int step = (cp == 0x2591) ? 3 : (cp == 0x2592) ? 2 : 1;
+        for (int y = 0; y < h; y++)
+            for (int x = (y % step); x < w; x += step)
+                if (cp != 0x2593 || ((x + y) & 1) == 0 || step == 1)
+                    M5Cardputer.Display.drawPixel(px + x, py + y, fg);
+        return;
+    }
+}
+
+static void drawBrailleGlyph(int px,int py,int w,int h,uint16_t fg,uint32_t cp){
+    static const uint8_t pos[8][2] = {{0,0},{0,1},{0,2},{1,0},{1,1},{1,2},{0,3},{1,3}};
+    uint8_t d = cp & 0xFF;
+    int dw = w/2, dh = h/4, ds = (w >= 10) ? 2 : 1;
+    for (int b = 0; b < 8; b++) if (d & (1 << b))
+        M5Cardputer.Display.fillRect(px + pos[b][0]*dw + (dw-ds)/2,
+                                     py + pos[b][1]*dh + (dh-ds)/2, ds, ds, fg);
+}
+
+// Asterisks / stars / bullets: what Claude Code's spinner and bullets are made of.
+static void drawStarGlyph(int px,int py,int w,int h,uint16_t fg,uint32_t cp){
+    int cx = px + w/2, cy = py + h/2;
+    int r  = (w < h ? w : h) / 2;
+    if (r < 2) r = 2;
+    if (cp == 0x2022 || cp == 0x25CF || cp == 0x2219) { M5Cardputer.Display.fillCircle(cx, cy, r/2 ? r/2 : 1, fg); return; }
+    if (cp == 0x25CB || cp == 0x25E6 || cp == 0x25CC) { M5Cardputer.Display.drawCircle(cx, cy, r/2 ? r/2 : 1, fg); return; }
+    if (cp == 0x25A0 || cp == 0x25AA) { M5Cardputer.Display.fillRect(cx-r/2, cy-r/2, r, r, fg); return; }
+    if (cp == 0x25A1 || cp == 0x25AB) { M5Cardputer.Display.drawRect(cx-r/2, cy-r/2, r, r, fg); return; }
+    // 4- or 8-spoke asterisk
+    bool eight = (cp != 0x2734 && cp != 0x2726 && cp != 0x2727);
+    M5Cardputer.Display.drawLine(cx, cy-r, cx, cy+r, fg);
+    M5Cardputer.Display.drawLine(cx-r, cy, cx+r, cy, fg);
+    if (eight) {
+        int d = (r * 7) / 10;
+        M5Cardputer.Display.drawLine(cx-d, cy-d, cx+d, cy+d, fg);
+        M5Cardputer.Display.drawLine(cx-d, cy+d, cx+d, cy-d, fg);
+    }
+}
+
+// Last resort: a readable ASCII stand-in. Returns 0 when nothing should be drawn
+// (the column is still consumed, so surrounding layout stays aligned).
+static char uniFallback(uint32_t cp){
+    if (cp == 0x2190) return '<';
+    if (cp == 0x2192) return '>';
+    if (cp == 0x2191) return '^';
+    if (cp == 0x2193) return 'v';
+    if (cp == 0x21B5 || cp == 0x23CE) return '<';
+    if (cp == 0x2026) return '.';
+    if (cp == 0x00B7 || cp == 0x2027) return '.';
+    if (cp == 0x2713 || cp == 0x2714) return 'v';
+    if (cp == 0x2717 || cp == 0x2718 || cp == 0x00D7) return 'x';
+    if (cp == 0x2571) return '/';
+    if (cp == 0x2572) return '\\';
+    if (cp == 0x2573) return 'X';
+    if (cp >= 0x2018 && cp <= 0x201B) return '\'';
+    if (cp >= 0x201C && cp <= 0x201F) return '"';
+    if (cp >= 0x2010 && cp <= 0x2015) return '-';
+    if (cp == 0x2212) return '-';
+    if (cp >= 0x20 && cp <= 0xFF) return (char)cp;
+    if (cp == 0xFFFD) return '*';
+    return 0;
+}
+
+static void paintGlyph(int px,int py,int w,int h,uint16_t cp,uint16_t fg,uint16_t bg){
+    if (!cp || cp == ' ') return;
+    if (cp < 0x80) {
+        M5Cardputer.Display.setTextColor(fg, bg);
+        M5Cardputer.Display.setCursor(px, py);
+        M5Cardputer.Display.write((char)cp);
+        return;
+    }
+    if (cp >= 0x2500 && cp <= 0x257F) {
+        uint8_t msk = BOXMASK[cp - 0x2500];
+        if (msk) { drawBoxGlyph(px, py, w, h, fg, msk); return; }
+    }
+    if (cp >= 0x2580 && cp <= 0x2595) { drawBlockGlyph(px, py, w, h, fg, cp); return; }
+    if (cp >= 0x2800 && cp <= 0x28FF) { drawBrailleGlyph(px, py, w, h, fg, cp); return; }
+    if ((cp >= 0x2731 && cp <= 0x273D) || cp == 0x2217 || cp == 0x2219 || cp == 0x22C6 ||
+        cp == 0x2726 || cp == 0x2727 || cp == 0x2605 || cp == 0x2606 ||
+        cp == 0x2022 || cp == 0x25CF || cp == 0x25CB || cp == 0x25E6 || cp == 0x25CC ||
+        cp == 0x25A0 || cp == 0x25A1 || cp == 0x25AA || cp == 0x25AB) {
+        drawStarGlyph(px, py, w, h, fg, cp); return;
+    }
+    char a = uniFallback(cp);
+    if (a && a != ' ') {
+        M5Cardputer.Display.setTextColor(fg, bg);
+        M5Cardputer.Display.setCursor(px, py);
+        M5Cardputer.Display.write(a);
+    }
+}
 
 void runSSHTerm(ssh_session sess, ssh_channel ch, const char* name) {
     // variable to store toggling
@@ -1845,22 +1974,14 @@ void runSSHTerm(ssh_session sess, ssh_channel ch, const char* name) {
         auto& cell = activeBuf()[row][col];
         int px = col * cw(), py = rowY(row);
         M5Cardputer.Display.fillRect(px, py, cw(), lh(), cell.bg);
-        if (cell.ch && cell.ch != ' ') {
-            M5Cardputer.Display.setTextColor(cell.fg, cell.bg);
-            M5Cardputer.Display.setCursor(px, py);
-            M5Cardputer.Display.write(cell.ch);
-        }
+        paintGlyph(px, py, cw(), lh(), cell.ch, cell.fg, cell.bg);
     };
 
     auto drawRow = [&](int row) {
         M5Cardputer.Display.fillRect(0, rowY(row), DW, lh(), C_BG);
         for (int c2 = 0; c2 < tCols; c2++) {
             auto& cell = activeBuf()[row][c2];
-            if (cell.ch && cell.ch != ' ') {
-                M5Cardputer.Display.setTextColor(cell.fg, cell.bg);
-                M5Cardputer.Display.setCursor(c2 * cw(), rowY(row));
-                M5Cardputer.Display.write(cell.ch);
-            }
+            paintGlyph(c2 * cw(), rowY(row), cw(), lh(), cell.ch, cell.fg, cell.bg);
         }
     };
 
@@ -1903,7 +2024,7 @@ void runSSHTerm(ssh_session sess, ssh_channel ch, const char* name) {
                 tbuf[bufIdx][r][c2] = {0, C_FG, C_BG, false};
     };
 
-    auto putChar = [&](char c2) {
+    auto putChar = [&](uint16_t c2) {
         if (tcx >= tCols) {
             tcx = 0; tcy++;
             if (tcy > scrollBot) { scrollRegionUp(1); tcy = scrollBot; }
@@ -1927,11 +2048,7 @@ void runSSHTerm(ssh_session sess, ssh_channel ch, const char* name) {
         eraseCursor();
         M5Cardputer.Display.fillRect(tcx * cw(), rowY(tcy), cw(), lh(), C_FG);
         auto& cell = activeBuf()[tcy][tcx];
-        if (cell.ch && cell.ch != ' ') {
-            M5Cardputer.Display.setTextColor(curBg, C_FG);
-            M5Cardputer.Display.setCursor(tcx * cw(), rowY(tcy));
-            M5Cardputer.Display.write(cell.ch);
-        }
+        paintGlyph(tcx * cw(), rowY(tcy), cw(), lh(), cell.ch, curBg, C_FG);
         lastCursorX = tcx;
         lastCursorY = tcy;
     };
@@ -2282,36 +2399,18 @@ void runSSHTerm(ssh_session sess, ssh_channel ch, const char* name) {
                     else if ((seq[0] & 0xF0) == 0xE0) cp = ((seq[0]&0x0F)<<12) | ((seq[1]&0x3F)<<6) | (seq[2]&0x3F);
                     else if ((seq[0] & 0xF8) == 0xF0) cp = ((seq[0]&0x07)<<18) | ((seq[1]&0x3F)<<12) | ((seq[2]&0x3F)<<6) | (seq[3]&0x3F);
 
-                    char mapped = '?';
-                    if      (cp == 0x00A0) mapped = ' ';
-                    else if (cp >= 0x2500 && cp <= 0x2501) mapped = '-';
-                    else if (cp == 0x2502 || cp == 0x2503) mapped = '|';
-                    else if (cp >= 0x2504 && cp <= 0x250F) mapped = '-';
-                    else if (cp >= 0x2510 && cp <= 0x2517) mapped = '+';
-                    else if (cp >= 0x2518 && cp <= 0x251F) mapped = '+';
-                    else if (cp >= 0x2520 && cp <= 0x252F) mapped = '+';
-                    else if (cp >= 0x2530 && cp <= 0x253F) mapped = '+';
-                    else if (cp >= 0x2540 && cp <= 0x254F) mapped = '+';
-                    else if (cp >= 0x2550 && cp <= 0x2551) mapped = (cp==0x2551)?'|':'-';
-                    else if (cp >= 0x2552 && cp <= 0x256C) mapped = '+';
-                    else if (cp >= 0x2574 && cp <= 0x257F) mapped = '+';
-                    else if (cp >= 0x2580 && cp <= 0x259F) mapped = '#';
-                    else if (cp == 0x2190) mapped = '<';
-                    else if (cp == 0x2192) mapped = '>';
-                    else if (cp == 0x2191) mapped = '^';
-                    else if (cp == 0x2193) mapped = 'v';
-                    else if (cp == 0x2022 || cp == 0x25CF) mapped = '*';
-                    else if (cp == 0x2026) mapped = '.';
-                    else if (cp == 0x00B7) mapped = '.';
-                    else if (cp >= 0x2018 && cp <= 0x201F) mapped = '"';
-                    else if (cp >= 0x20 && cp <= 0xFF) mapped = (char)cp;
-
-                    if (mapped != '?') putChar(mapped);
+                    // Zero-width and combining marks must not consume a column.
+                    if (cp == 0x200B || cp == 0x200C || cp == 0x200D || cp == 0xFEFF ||
+                        cp == 0xFE0E  || cp == 0xFE0F || (cp >= 0x0300 && cp <= 0x036F)) continue;
+                    if (cp == 0x00A0) { putChar(' '); continue; }
+                    // Anything else consumes exactly one column, drawn or not, so
+                    // that column-positioned TUI output stays aligned.
+                    putChar((uint16_t)(cp > 0xFFFF ? 0xFFFD : cp));
                     continue;
                 }
                 if (c2 >= 0x80) continue;
 
-                putChar((char)c2);
+                putChar((uint16_t)c2);
             }
         }
         if (n > 0) drawCursor();        
